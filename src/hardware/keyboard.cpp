@@ -355,8 +355,10 @@ void KEYBOARD_AddBuffer(uint16_t data) {
         else {
             if (!keyb.p60changed) {
                 keyb.scheduled=true;
+                //
+                JBO_StartPICAddEventTrace();
                 PIC_AddEvent(KEYBOARD_TransferBuffer,KEYDELAY);
-	    }
+            }
         }
     }
 }

@@ -201,7 +201,8 @@ static void cmos_checktimer(void) {
     //double remd=fmod(PIC_FullIndex(),(double)cmos.timer.delay);
     double index = PIC_FullIndex();
     double remd = fma((index / (double)cmos.timer.delay), -(double)cmos.timer.delay, index);
-    PIC_AddEvent(cmos_timerevent,(float)((double)cmos.timer.delay-remd)); //Should be more like a real pc. Check
+    // TODO: JBO: disabled PIC_AddEvent(cmos_timerevent
+    //PIC_AddEvent(cmos_timerevent,(float)((double)cmos.timer.delay-remd)); //Should be more like a real pc. Check
 //  status reg A reading with this (and with other delays actually)
 }
 

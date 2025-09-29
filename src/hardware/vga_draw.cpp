@@ -3577,7 +3577,7 @@ void VGA_FreeBiosLogo(void) {
 	BIOSlogo.free();
 }
 
-static void VGA_DrawSingleLine(Bitu /*blah*/) {
+/*static*/ void VGA_DrawSingleLine(Bitu /*blah*/) {
     unsigned int lines = 0;
     bool skiprender;
 
@@ -5674,7 +5674,7 @@ extern bool DEBUG_HaltOnRetrace;
 Bitu DEBUG_EnableDebugger(void);
 #endif
 
-static void VGA_VerticalTimer(Bitu /*val*/) {
+/*static*/ void VGA_VerticalTimer(Bitu /*val*/) {
 	double current_time = PIC_GetCurrentEventTime();
 
 #if C_DEBUG

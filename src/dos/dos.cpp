@@ -525,27 +525,27 @@ int disk_data_rate = 2100000;    // 2.1MBytes/sec mid 1990s IDE PIO hard drive w
 int floppy_data_rate;
 
 void diskio_delay(Bits value/*bytes*/, int type = -1) {
-    if ((type == 0 && floppy_data_rate != 0) || (type != 0 && disk_data_rate != 0)) {
-        double scalar;
-        double endtime;
+    //if ((type == 0 && floppy_data_rate != 0) || (type != 0 && disk_data_rate != 0)) {
+    //    double scalar;
+    //    double endtime;
 
-        if(type == 0) { // Floppy
-            scalar = (double)value / floppy_data_rate; 
-            endtime = PIC_FullIndex() + (scalar * 1000);
-        }
-        else { // Hard drive or CD-ROM
-            scalar = (double)value / disk_data_rate;
-            endtime = PIC_FullIndex() + (scalar * 1000);
-        }
+    //    if(type == 0) { // Floppy
+    //        scalar = (double)value / floppy_data_rate; 
+    //        endtime = PIC_FullIndex() + (scalar * 1000);
+    //    }
+    //    else { // Hard drive or CD-ROM
+    //        scalar = (double)value / disk_data_rate;
+    //        endtime = PIC_FullIndex() + (scalar * 1000);
+    //    }
 
-        /* MS-DOS will most likely enable interrupts in the course of
-         * performing disk I/O */
-        CPU_STI();
+    //    /* MS-DOS will most likely enable interrupts in the course of
+    //     * performing disk I/O */
+    //    CPU_STI();
 
-        do {
-            CALLBACK_Idle();
-        } while (PIC_FullIndex() < endtime);
-    }
+    //    do {
+    //        CALLBACK_Idle();
+    //    } while (PIC_FullIndex() < endtime);
+    //}
 }
 
 static void diskio_delay_drive(uint8_t drive, uint16_t delay) {

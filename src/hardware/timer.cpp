@@ -28,6 +28,10 @@
 #include "timer.h"
 #include "setup.h"
 #include "control.h"
+#include <chrono>
+
+const std::chrono::steady_clock::time_point system_start_time = std::chrono::steady_clock::now();
+
 
 extern bool VGA_PITsync;
 extern double vga_fps;

@@ -404,25 +404,60 @@ IO_WriteHandleObject::~IO_WriteHandleObject(){
 
 /* how much delay to add to I/O in nanoseconds */
 int io_delay_ns[3] = {-1,-1,-1};
+//
+///* nonzero if we're in a callback */
+//extern unsigned int last_callback;
+//
+//inline void IO_USEC_read_delay(const unsigned int szidx) {
+//	if (io_delay_ns[szidx] > 0 && last_callback == 0/*NOT running within a callback function*/) {
+//		Bits delaycyc = (CPU_CycleMax * io_delay_ns[szidx]) / 1000000;
+//		CPU_Cycles -= delaycyc;
+//		CPU_IODelayRemoved += delaycyc;
+//	}
+//}
+//
+//inline void IO_USEC_write_delay(const unsigned int szidx) {
+//	if (io_delay_ns[szidx] > 0 && last_callback == 0/*NOT running within a callback function*/) {
+//		Bits delaycyc = (CPU_CycleMax * io_delay_ns[szidx] * 3) / (1000000 * 4);
+//		CPU_Cycles -= delaycyc;
+//		CPU_IODelayRemoved += delaycyc;
+//	}
+//}
 
-/* nonzero if we're in a callback */
-extern unsigned int last_callback;
+constexpr double IODELAY_READ_MICROS = 1.0;
+constexpr double IODELAY_WRITE_MICROS = 0.75;
 
-inline void IO_USEC_read_delay(const unsigned int szidx) {
-	if (io_delay_ns[szidx] > 0 && last_callback == 0/*NOT running within a callback function*/) {
-		Bits delaycyc = (CPU_CycleMax * io_delay_ns[szidx]) / 1000000;
-		CPU_Cycles -= delaycyc;
-		CPU_IODelayRemoved += delaycyc;
-	}
+constexpr int32_t IODELAY_READ_MICROSk = static_cast<int32_t>(
+    1024 / IODELAY_READ_MICROS);
+constexpr int32_t IODELAY_WRITE_MICROSk = static_cast<int32_t>(
+    1024 / IODELAY_WRITE_MICROS);
+
+inline void IO_USEC_read_delay(const unsigned int szidx)
+{
+    UNREFERENCED_PARAMETER(szidx);
+
+    //auto delaycyc = CPU_CycleMax / IODELAY_READ_MICROSk;
+    //if(delaycyc > CPU_Cycles)
+    //{
+    //    delaycyc = CPU_Cycles;
+    //}
+    //CPU_Cycles -= delaycyc;
+    //CPU_IODelayRemoved += delaycyc;
 }
 
-inline void IO_USEC_write_delay(const unsigned int szidx) {
-	if (io_delay_ns[szidx] > 0 && last_callback == 0/*NOT running within a callback function*/) {
-		Bits delaycyc = (CPU_CycleMax * io_delay_ns[szidx] * 3) / (1000000 * 4);
-		CPU_Cycles -= delaycyc;
-		CPU_IODelayRemoved += delaycyc;
-	}
+inline void IO_USEC_write_delay(const unsigned int szidx)
+{
+    UNREFERENCED_PARAMETER(szidx);
+
+    //auto delaycyc = CPU_CycleMax / IODELAY_WRITE_MICROSk;
+    //if(delaycyc > CPU_Cycles)
+    //{
+    //    delaycyc = CPU_Cycles;
+    //}
+    //CPU_Cycles -= delaycyc;
+    //CPU_IODelayRemoved += delaycyc;
 }
+
 
 #ifdef ENABLE_PORTLOG
 static uint8_t crtc_index = 0;

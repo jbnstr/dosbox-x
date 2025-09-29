@@ -57,19 +57,19 @@ uint32_t Netwrapper_GetCapabilities()
 	return retval;
 }
 
-static inline int GetTicksDiff(const int64_t new_ticks, const int64_t old_ticks)
-{
-	assert(new_ticks >= old_ticks);
-	assert((new_ticks - old_ticks) <= INT_MAX);
-	return static_cast<int>(new_ticks - old_ticks);
-}
-
-static inline int GetTicksSince(const int64_t old_ticks)
-{
-	const auto now = GetTicks();
-	assert((now - old_ticks) <= INT_MAX);
-	return GetTicksDiff(now, old_ticks);
-}
+//static inline int GetTicksDiff(const int64_t new_ticks, const int64_t old_ticks)
+//{
+//	assert(new_ticks >= old_ticks);
+//	assert((new_ticks - old_ticks) <= INT_MAX);
+//	return static_cast<int>(new_ticks - old_ticks);
+//}
+//
+//static inline int GetTicksSince(const int64_t old_ticks)
+//{
+//	const auto now = GetTicks();
+//	assert((now - old_ticks) <= INT_MAX);
+//	return GetTicksDiff(now, old_ticks);
+//}
 
 // Constants
 constexpr int connection_timeout_ms = 5000;

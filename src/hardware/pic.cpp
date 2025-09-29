@@ -18,6 +18,11 @@
 
 #include <assert.h>
 
+//#define _AMD64_
+#include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+
 #include "dosbox.h"
 #include "inout.h"
 #include "cpu.h"
@@ -28,6 +33,8 @@
 #include "setup.h"
 #include "control.h"
 
+#include "jbo_dbg_trace.h"
+
 #if defined(_MSC_VER)
 # pragma warning(disable:4244) /* const fmath::local::uint64_t to double possible loss of data */
 #endif
@@ -36,8 +43,14 @@
 
 unsigned long PIC_irq_delay_ns = 0;
 
+// pic.cpp – near the top
+static double min_irqcheck_delay_ticks = 10; // 10; // 0.5; // 0.25; // default: quarter of a tick
+// Optionally expose this via config if you want to tweak without recompiling
+// e.g., in DOSBox-X config parser: min_irqcheck_delay_ticks = section->Get_double("min_irqcheck_delay_ticks");
+
 bool never_mark_cascade_in_service = false;
 bool ignore_cascade_in_service = false;
+
 
 struct PIC_Controller {
     Bitu icw_words;
@@ -174,10 +187,19 @@ void PIC_Controller::activate() {
     //Stops CPU if master, signals master if slave
     if(this == &master) {
         //cycles 0, take care of the port IO stuff added in raise_irq base caller.
-        if (!PIC_IRQCheckPending) {
-            /* NTS: PIC_AddEvent by design caps CPU_Cycles to make the event happen on time */
+        //if(!PIC_IRQCheckPending)
+        //{
+        //    /* NTS: PIC_AddEvent by design caps CPU_Cycles to make the event happen on time */
+        //    PIC_IRQCheckPending = 1;
+        //    PIC_AddEvent(PIC_IRQCheckDelayed, (double)PIC_irq_delay_ns / 1000000, 0);
+        //}
+        if(!PIC_IRQCheckPending)
+        {
             PIC_IRQCheckPending = 1;
-            PIC_AddEvent(PIC_IRQCheckDelayed,(double)PIC_irq_delay_ns / 1000000,0);
+            double delay_ticks = (double)PIC_irq_delay_ns / 1000000.0;
+            if(delay_ticks < min_irqcheck_delay_ticks)
+                delay_ticks = min_irqcheck_delay_ticks;
+            PIC_AddEvent(PIC_IRQCheckDelayed, delay_ticks, 0);
         }
     } else {
         master.raise_irq(master_cascade_irq);
@@ -237,6 +259,13 @@ static struct {
     PICEntry * free_entry;
     PICEntry * next_entry;
 } pic_queue;
+
+
+pic_tickindex_t JBO_GetNextIndex()
+{
+    return pic_queue.next_entry ? pic_queue.next_entry->index : -1;
+}
+
 
 static void write_command(Bitu port,Bitu val,Bitu iolen) {
     (void)iolen;//UNUSED
@@ -538,7 +567,7 @@ static void inline master_startIRQ(Bitu i){
     CPU_HW_Interrupt(master.vector_base + i);
 }
 
-void PIC_runIRQs(void) {
+void PIC_runIRQs_org(void) {
     if (!GETFLAG(IF)) return;
     if (GCC_UNLIKELY(!PIC_IRQCheck)) return;
     if (GCC_UNLIKELY(cpudecoder==CPU_Core_Normal_Trap_Run)) return; // FIXME: Why?
@@ -578,12 +607,192 @@ void PIC_runIRQs(void) {
     /* continue (delayed) processing if more interrupts to handle */
     PIC_IRQCheck = 0;
     if (i != max) {
-        if (!PIC_IRQCheckPending) {
+        //if (!PIC_IRQCheckPending) {
+        //    PIC_IRQCheckPending = 1;
+        //    PIC_AddEvent(PIC_IRQCheckDelayed,(double)PIC_irq_delay_ns / 1000000,0);
+        //}
+        if(!PIC_IRQCheckPending)
+        {
             PIC_IRQCheckPending = 1;
-            PIC_AddEvent(PIC_IRQCheckDelayed,(double)PIC_irq_delay_ns / 1000000,0);
+            double delay_ticks = (double)PIC_irq_delay_ns / 1000000.0;
+            if(delay_ticks < min_irqcheck_delay_ticks)
+                delay_ticks = min_irqcheck_delay_ticks;
+            PIC_AddEvent(PIC_IRQCheckDelayed, delay_ticks, 0);
         }
     }
 }
+
+void PIC_runIRQs_v2(void)
+{
+    if(!GETFLAG(IF)) return;
+    if(GCC_UNLIKELY(!PIC_IRQCheck)) return;
+    if(GCC_UNLIKELY(cpudecoder == CPU_Core_Normal_Trap_Run)) return; // FIXME: Why?
+    if(GCC_UNLIKELY(CPU_NMI_active)) return;
+    if(GCC_UNLIKELY(CPU_NMI_pending))
+    {
+        CPU_NMI_Interrupt(); // converts pending to active
+        return; /* NMI has higher priority than PIC */
+    }
+
+    const int max_batch = 8; // tune as needed
+    int serviced = 0;
+
+    // Batch loop
+    while(serviced < max_batch)
+    {
+        const uint8_t p = (master.irr & master.imrr) & master.isrr;
+        uint8_t max = master.special ? 8 : master.active_irq;
+        uint8_t i, s;
+
+        if(ignore_cascade_in_service && max == (unsigned char)master_cascade_irq)
+            max++;
+
+        bool found = false;
+        for(i = 0, s = 1; i < max; i++, s <<= 1)
+        {
+            if(p & s)
+            {
+                if(PIC_IRQ_hax[i] & PIC_irq_hack_cs_equ_ds)
+                    if(!IRQ_hack_check_cs_equ_ds(i))
+                        continue; // skip IRQ
+
+                if((int)i == master_cascade_irq)
+                { // second PIC
+                    slave_startIRQ();
+                }
+                else
+                {
+                    master_startIRQ(i);
+                }
+                found = true;
+                serviced++;
+                break; // break inner for-loop, not the batch loop
+            }
+        }
+
+        if(slave.auto_eoi)
+            slave.check_for_irq();
+        if(master.auto_eoi)
+            master.check_for_irq();
+
+        if(!found)
+        {
+            // No more IRQs pending
+            break;
+        }
+    }
+
+    // Reset IRQ check flag
+    PIC_IRQCheck = 0;
+
+    // If there are still IRQs pending after batch, schedule delayed check
+    const uint8_t p_remain = (master.irr & master.imrr) & master.isrr;
+    if(p_remain)
+    {
+        //if(!PIC_IRQCheckPending)
+        //{
+        //    PIC_IRQCheckPending = 1;
+        //    PIC_AddEvent(PIC_IRQCheckDelayed, (double)PIC_irq_delay_ns / 1000000, 0);
+        //}
+        if(!PIC_IRQCheckPending)
+        {
+            PIC_IRQCheckPending = 1;
+            double delay_ticks = (double)PIC_irq_delay_ns / 1000000.0;
+            if(delay_ticks < min_irqcheck_delay_ticks)
+                delay_ticks = min_irqcheck_delay_ticks;
+            PIC_AddEvent(PIC_IRQCheckDelayed, delay_ticks, 0);
+        }
+    }
+}
+
+void PIC_runIRQs(void)
+{
+    if(!GETFLAG(IF)) return;
+    if(GCC_UNLIKELY(!PIC_IRQCheck)) return;
+    if(GCC_UNLIKELY(cpudecoder == CPU_Core_Normal_Trap_Run)) return; // FIXME: Why?
+    if(GCC_UNLIKELY(CPU_NMI_active)) return;
+    if(GCC_UNLIKELY(CPU_NMI_pending))
+    {
+        CPU_NMI_Interrupt(); // converts pending to active
+        return; /* NMI has higher priority than PIC */
+    }
+
+    const int max_batch = 8; // tune as needed
+    int serviced = 0;
+
+    while(serviced < max_batch)
+    {
+        const uint8_t p = (master.irr & master.imrr) & master.isrr;
+        uint8_t max = master.special ? 8 : master.active_irq;
+        uint8_t i, s;
+
+        if(ignore_cascade_in_service && max == (unsigned char)master_cascade_irq)
+            max++;
+
+        bool found = false;
+        for(i = 0, s = 1; i < max; i++, s <<= 1)
+        {
+            if(p & s)
+            {
+                if(PIC_IRQ_hax[i] & PIC_irq_hack_cs_equ_ds)
+                    if(!IRQ_hack_check_cs_equ_ds(i))
+                        continue; // skip IRQ
+
+                if((int)i == master_cascade_irq)
+                {
+                    slave_startIRQ();
+                }
+                else
+                {
+                    master_startIRQ(i);
+                }
+                found = true;
+                serviced++;
+                break;
+            }
+        }
+
+        if(slave.auto_eoi)
+            slave.check_for_irq();
+        if(master.auto_eoi)
+            master.check_for_irq();
+
+        if(!found)
+            break;
+    }
+
+    // --- JBO: DEBUG: report how many IRQs we serviced in this call  ---
+    //if(serviced > 0)
+    //{
+    //    char dbg[128];
+    //    sprintf(dbg, "[PIC_runIRQs] Serviced %d IRQ(s) in one call\n", serviced);
+    //    OutputDebugStringA(dbg);
+    //}
+    if(serviced > 1)
+    {
+        char dbg[128];
+        sprintf(dbg, "[PIC_runIRQs] Batched %d IRQs in one call\n", serviced);
+        OutputDebugStringA(dbg);
+    }
+
+    // ------------------------------------------------------------
+
+    PIC_IRQCheck = 0;
+
+    const uint8_t p_remain = (master.irr & master.imrr) & master.isrr;
+    if(p_remain)
+    {
+        if(!PIC_IRQCheckPending)
+        {
+            PIC_IRQCheckPending = 1;
+            double delay_ticks = (double)PIC_irq_delay_ns / 1000000.0;
+            if(delay_ticks < min_irqcheck_delay_ticks)
+                delay_ticks = min_irqcheck_delay_ticks;
+            PIC_AddEvent(PIC_IRQCheckDelayed, delay_ticks, 0);
+        }
+    }
+}
+
 
 void PIC_SetIRQMask(Bitu irq, bool masked) {
     Bitu t = irq>7 ? (irq - 8): irq;
@@ -621,34 +830,88 @@ void DEBUG_PICMask(int irq,bool mask) {
 }
 
 static void AddEntry(PICEntry * entry) {
+
     PICEntry * find_entry=pic_queue.next_entry;
-    if (GCC_UNLIKELY(!find_entry)) {
+
+    if (GCC_UNLIKELY(!find_entry))
+    {
         entry->next = nullptr;
         pic_queue.next_entry=entry;
-    } else if (find_entry->index>entry->index) {
+    }
+    else if (find_entry->index>entry->index)
+    {
         pic_queue.next_entry=entry;
         entry->next=find_entry;
-    } else while (find_entry) {
-        if (find_entry->next) {
-            /* See if the next index comes later than this one */
-            if (find_entry->next->index > entry->index) {
-                entry->next=find_entry->next;
-                find_entry->next=entry;
-                break;
-            } else {
-                find_entry=find_entry->next;
+    }
+    else
+    {
+        while(find_entry)
+        {
+            if(find_entry->next)
+            {
+                /* See if the next index comes later than this one */
+                if(find_entry->next->index > entry->index)
+                {
+                    entry->next = find_entry->next;
+                    find_entry->next = entry;
+                    break;
+                }
+                else
+                {
+                    find_entry = find_entry->next;
+                }
             }
-        } else {
-            entry->next=find_entry->next;
-            find_entry->next=entry;
-            break;
+            else
+            {
+                entry->next = find_entry->next;
+                find_entry->next = entry;
+                break;
+            }
         }
     }
-    Bits cycles=PIC_MakeCycles(pic_queue.next_entry->index-PIC_TickIndex());
+    Bits cycles=PIC_MakeCycles(pic_queue.next_entry->index - PIC_TickIndex());
+
+    if(cycles < 1000)
+    {
+        Bits dummy = cycles;
+    }
+
+    //LOG_MSG("JBO: PIC_AddEntry: next_event_index=%f tick_index=%f cycles_until_event=%d CPU_Cycles=%ld CPU_CycleMax=%ld CPU_CycleLeft=%ld",
+    //    (double)pic_queue.next_entry->index,
+    //    (double)PIC_TickIndex(),
+    //    (int)cycles, // cycles_until_event
+    //    (long)CPU_Cycles,
+    //    (long)CPU_CycleMax,
+    //    (long)CPU_CycleLeft);
+
+    // Original "cut to zero" block:
     if (cycles<CPU_Cycles) {
         CPU_CycleLeft+=CPU_Cycles;
         CPU_Cycles=0;
     }
+
+    //if(cycles < CPU_Cycles)
+    //{
+    //    const Bits min_cycles = 1500; // 500; // or 1000+
+    //    Bits want = (cycles < min_cycles ? min_cycles : cycles);
+    //    if(CPU_CycleLeft < want) CPU_CycleLeft = want;
+    //    CPU_Cycles = want;
+    //}
+
+    //const Bits min_cycles = 1500;
+    //if(cycles < min_cycles)
+    //{
+    //    CPU_Cycles = min_cycles;
+    //    if(CPU_CycleLeft < min_cycles) CPU_CycleLeft = min_cycles;
+    //}
+
+    //const Bits min_cycles = 1500;
+    //if(cycles < min_cycles)
+    //{
+    //    CPU_Cycles = min_cycles;
+    //    CPU_CycleLeft += CPU_Cycles;
+    //}
+
 }
 
 static bool InEventService = false;
@@ -661,11 +924,186 @@ pic_tickindex_t PIC_GetCurrentEventTime(void) {
         return PIC_FullIndex();
 }
 
+static uint64_t cnt_scanline = 0, cnt_vblank = 0, cnt_other = 0;
+static bool fast_compile_mode = (getenv("DOSBOXX_FAST_COMPILE") != nullptr);
+// forward decls (or externs) so the compiler can compare addresses
+extern void VGA_VerticalTimer(Bitu);
+extern void VGA_DrawSingleLine(Bitu);
+
+
+static bool g_trace_active = false;
+static uint64_t g_trace_start_ms = 0;
+static const uint64_t g_trace_duration_ms = 5000; // log for 5 seconds
+static const double g_delay_threshold_ticks = 5.0; // only log short delays
+
+// Call this when you want to start logging (e.g., hook it to a key or event)
+void JBO_StartPICAddEventTrace()
+{
+    g_trace_active = true;
+    g_trace_start_ms = GetTickCount64();
+}
+
+
+static SYMBOL_INFO* g_symbol = (SYMBOL_INFO*)malloc(sizeof(SYMBOL_INFO) + 256);
+
 void PIC_AddEvent(PIC_EventHandler handler,pic_tickindex_t delay,Bitu val) {
+
+    // JBO --- BEGIN DEBUG LOGGING ---
+
+
+    // In PIC_AddEvent():
+    if(false && g_trace_active)
+    {
+        uint64_t now_ms = GetTickCount64();
+        if(now_ms - g_trace_start_ms > g_trace_duration_ms)
+        {
+            g_trace_active = false; // stop after duration
+        }
+        else if(delay < g_delay_threshold_ticks)
+        {
+            // Resolve handler name
+            char handler_name[256] = "<unknown>";
+            DWORD64 displacement = 0;
+
+            // Prepare SYMBOL_INFO structure
+            memset(g_symbol, 0, sizeof(SYMBOL_INFO) + 256);
+            g_symbol->MaxNameLen = 255;
+            g_symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+
+            if(SymFromAddr(GetCurrentProcess(), (DWORD64)(uintptr_t)handler, &displacement, g_symbol))
+            {
+                strncpy(handler_name, g_symbol->Name, sizeof(handler_name) - 1);
+                handler_name[sizeof(handler_name) - 1] = '\0';
+            }
+
+            double delay_cycles = delay * CPU_CycleMax;
+
+            char dbg[512];
+            sprintf(dbg,
+                "[PIC_AddEvent] handler=%s delay_ticks=%.3f delay_cycles=%.0f CPU_CycleMax=%d\n",
+                handler_name,
+                delay,
+                delay_cycles,
+                (int)CPU_CycleMax
+            );
+            OutputDebugStringA(dbg);
+        }
+    }
+
+    if(delay < 0.5)
+    {
+        {
+            char handler_name[256] = "<unknown>";
+            DWORD64 displacement = 0;
+    
+            // Prepare SYMBOL_INFO structure
+            memset(g_symbol, 0, sizeof(SYMBOL_INFO) + 256);
+            g_symbol->MaxNameLen = 255;
+            g_symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+    
+            // Resolve the function pointer to a symbol name
+            if(SymFromAddr(GetCurrentProcess(), (DWORD64)(uintptr_t)handler, &displacement, g_symbol))
+            {
+                strncpy(handler_name, g_symbol->Name, sizeof(handler_name) - 1);
+                handler_name[sizeof(handler_name) - 1] = '\0';
+            }
+    
+            double delay_cycles = delay * CPU_CycleMax;
+    
+            char dbg[512];
+            sprintf(dbg,
+                "JBO [PIC_AddEvent] handler=%s delay_ticks=%.3f delay_cycles=%.0f CPU_CycleMax=%d\n",
+                handler_name,
+                delay,  // delay_ticks
+                delay_cycles,
+                (int)CPU_CycleMax
+            );
+            OutputDebugStringA(dbg);
+        }
+    }
+    
+    // --- END DEBUG LOGGING ---
+
+
     if (GCC_UNLIKELY(!pic_queue.free_entry)) {
         LOG(LOG_PIC,LOG_ERROR)("Event queue full");
         return;
     }
+
+    #pragma region Hide
+
+    // --- BEGIN: fast-compile hack (scanline coalescer) ---
+
+    //if(fast_compile_mode)
+    //{
+    //    // Treat ultra-short (scanline-ish) delays specially
+    //    const double scanline_ms = 0.05;   // ~ one scanline
+    //    const double coalesce_ms = 0.50;   // run at ~2 kHz instead of ~15–30 kHz
+
+    //    // identify likely VGA hot events and coalesce
+    //    if((handler == &VGA_DrawSingleLine || handler == &VGA_VerticalTimer))
+    //    {
+    //        double d_ms = (double)delay;
+    //        if(d_ms > 0.0 && d_ms < scanline_ms)
+    //        {
+    //            delay = (pic_tickindex_t)coalesce_ms; // push it out
+    //        }
+    //        // Optional hard throttle: drop N-1 scanline events
+    //        // static int dropN = 3; static int counter = 0;
+    //        // if ((++counter % dropN) != 0) return;
+    //    }
+    //}
+
+    //if(fast_compile_mode)
+    //{
+    //    if(handler == &VGA_DrawSingleLine) ++cnt_scanline;
+    //    else if(handler == &VGA_VerticalTimer) ++cnt_vblank;
+    //    else ++cnt_other;
+
+    //    if(((cnt_scanline + cnt_vblank + cnt_other) & 0xFFFF) == 0)
+    //    {
+    //        LOG_MSG("FAST: queued %llu scanline, %llu vblank, %llu other",
+    //            (unsigned long long)cnt_scanline,
+    //            (unsigned long long)cnt_vblank,
+    //            (unsigned long long)cnt_other);
+    //    }
+    //}
+
+    //static bool fast_compile_mode = (getenv("DOSBOXX_FAST_COMPILE") != nullptr);
+
+    //// compute the delay (in "ms-ish" PIC units) before queuing
+    //double delay_ms = delay; // DOSBox-X PIC delay argument is in ms units
+
+    //if(fast_compile_mode)
+    //{
+    //    // any event sooner than 0.05 ms (≈ scanline timing) is assumed "video-ish"
+    //    const double min_ms = 0.50; // 0.5 ms ~ 2 kHz; tune as desired
+    //    if(delay_ms > 0.0 && delay_ms < 0.05)
+    //    {
+    //        delay_ms = min_ms;
+    //    }
+    //}
+
+    //// re-assign the (possibly inflated) delay back before computing entry->index
+    //delay = delay_ms;
+
+
+
+
+
+    // Hard drop option: no drawing at all, display stays black!
+    //if(fast_compile_mode)
+    //{
+    //    if(delay > 0.0 && delay < 0.05)
+    //    {
+    //        return; // do not queue ultra-short events (likely VGA scanline)
+    //    }
+    //}
+
+    // --- END: fast-compile hack ---
+
+    #pragma endregion
+
     PICEntry * entry=pic_queue.free_entry;
     if(InEventService) entry->index = delay + srv_lag;
     else entry->index = delay + PIC_TickIndex();
@@ -729,75 +1167,138 @@ extern ClockDomain clockdom_DOSBox_cycles;
 //#define DEBUG_CPU_CYCLE_OVERRUN
 //#define DEBUG_PIC_IRQCHECK_VS_IRR
 
-bool PIC_RunQueue(void) {
-#if C_DEBUG
-    bool IsDebuggerActive(void);
-    bool IsDebuggerRunwatch(void);
-    if (IsDebuggerActive() && !IsDebuggerRunwatch())
-        return false;
-#endif
-#ifdef DEBUG_CPU_CYCLE_OVERRUN
-    /* I/O delay can cause negative CPU_Cycles and PIC event / audio rendering issues */
-    cpu_cycles_count_t overrun = -std::min(CPU_Cycles,(cpu_cycles_count_t)0);
+uint64_t pic_calls = 0;
+uint64_t pic_events = 0;
+uint64_t pic_out_of_cycles = 0; // preempted because out of cycles
+uint64_t pic_out_of_cycles_with_pending_ticks_remain = 0;
+uint64_t pic_limit_cycles = 0;
+uint64_t pic_keep_cycles = 0;
 
-    if (overrun > (CPU_CycleMax/100))
-        LOG_MSG("PIC_RunQueue: CPU cycles count overrun by %ld (%.3fms)\n",(signed long)overrun,(double)overrun / CPU_CycleMax);
-#endif
+extern uint32_t ticksRemain;
+
+bool PIC_RunQueue(void) {
+
+    /* Check the queue for an entry */
+    Bits index_nd = PIC_TickIndexND();
+
+    bool result = true;
+
+    //static uint64_t pic_calls = 0;
+    //static uint64_t pic_events = 0;
+    //static uint64_t pic_out_of_cycles = 0;
+    //static uint64_t pic_limit_cycles = 0;
+    //static uint64_t pic_keep_cycles = 0;
+
+    pic_calls++;
 
     /* Check to see if a new millisecond needs to be started */
     CPU_CycleLeft += CPU_Cycles;
     CPU_Cycles = 0;
-
-#ifdef DEBUG_PIC_IRQCHECK_VS_IRR
-    // WARNING: If the problem is the cascade interrupt un-acknowledged, this will give a false positive
-    if (!PIC_IRQCheck && !PIC_IRQCheckPending && ((master.irr&master.imrr) != 0 || (slave.irr&slave.imrr) != 0))
-        LOG_MSG("PIC_IRQCheck not set and interrupts pending");
-#endif
-
-    if (CPU_CycleLeft > 0) {
-        if (PIC_IRQCheck)
-            PIC_runIRQs();
-
-        /* Check the queue for an entry */
-        Bits index_nd=PIC_TickIndexND();
-        InEventService = true;
-        while (pic_queue.next_entry && (pic_queue.next_entry->index*CPU_CycleMax<=index_nd)) {
-            PICEntry * entry=pic_queue.next_entry;
-            pic_queue.next_entry=entry->next;
-            srv_lag = entry->index;
-
-            if (entry->pic_event != NULL)
-                (entry->pic_event)(entry->value); // call the event handler
-            else
-                LOG(LOG_MISC,LOG_WARN)("PIC: Event in queue with NULL handler"); // This can happen after save state / load state
-
-            /* Put the entry in the free list */
-            entry->next=pic_queue.free_entry;
-            pic_queue.free_entry=entry;
+    if(CPU_CycleLeft <= 0)
+    {
+        //return false;
+        pic_out_of_cycles++;
+        if(ticksRemain > 0)
+        {
+            // We are out of cycles, but there are still ticks remaining.
+            pic_out_of_cycles_with_pending_ticks_remain++;
         }
-        InEventService = false;
-
-        /* Check when to set the new cycle end */
-        if (pic_queue.next_entry) {
-            Bits cycles=(Bits)(pic_queue.next_entry->index*CPU_CycleMax-index_nd);
-            if (GCC_UNLIKELY(!cycles)) cycles=1;
-            if (cycles<CPU_CycleLeft) {
-                CPU_Cycles=cycles;
-            } else {
-                CPU_Cycles=CPU_CycleLeft;
-            }
-        } else CPU_Cycles=CPU_CycleLeft;
-        CPU_CycleLeft-=CPU_Cycles;
-
-        if (PIC_IRQCheck)
-            PIC_runIRQs();
+        else
+        {
+            int aap = 0;
+        }
+        result = false;
+        goto done;
     }
 
-    /* if we're out of cycles, then return false. don't execute any more instructions */
-    if ((CPU_CycleLeft+CPU_Cycles) <= 0)
-        return false;
+    InEventService = true;
+    while (pic_queue.next_entry && (pic_queue.next_entry->index*CPU_CycleMax<=index_nd)) {
+        PICEntry * entry=pic_queue.next_entry;
+        pic_queue.next_entry=entry->next;
+        srv_lag = entry->index;
 
-    return true;
+        if(entry->pic_event != NULL)
+        {
+            pic_events++;
+            (entry->pic_event)(entry->value); // call the event handler
+        }
+        else
+            LOG(LOG_MISC,LOG_WARN)("PIC: Event in queue with NULL handler"); // This can happen after save state / load state
+
+        /* Put the entry in the free list */
+        entry->next=pic_queue.free_entry;
+        pic_queue.free_entry=entry;
+    }
+    InEventService = false;
+
+    /* Check when to set the new cycle end */
+    if (pic_queue.next_entry) {
+        Bits cycles=(Bits)(pic_queue.next_entry->index*CPU_CycleMax-index_nd);
+        if (GCC_UNLIKELY(!cycles)) cycles=1;
+		if (cycles < CPU_CycleLeft) {
+			pic_limit_cycles++;
+			CPU_Cycles = cycles;
+		} else {
+			pic_keep_cycles++;
+			CPU_Cycles = CPU_CycleLeft;
+		}
+    } else
+        CPU_Cycles=CPU_CycleLeft;
+
+    CPU_CycleLeft-=CPU_Cycles;
+
+    //if (PIC_IRQCheck)
+    PIC_runIRQs();
+
+done:
+
+    if(0 && (pic_calls % 1000) == 0)
+    {
+        JBO_DBG_TRACE("[PIC_RunQueue] calls = %llu, events = %llu, preempt = %4d (%d), limit_cycles = %4d of %4d (%8.3f %%)\n",
+            (unsigned long long)pic_calls,
+            (unsigned long long)pic_events,
+            //(double)pic_events / (double)pic_calls,
+            (int)pic_out_of_cycles,
+            (int)pic_out_of_cycles_with_pending_ticks_remain,
+            (int)pic_limit_cycles,
+            (int)1000 - pic_out_of_cycles,
+            ((double)pic_limit_cycles /
+            (double)(1000 - pic_out_of_cycles) * 100.0));
+
+        //static char buf[256]{};
+        ////sprintf(buf,
+        ////    "[PIC_RunQueue] calls = %llu, events = %llu, avg_events_per_call = %6.3f, preempt = %4d (%d), limit_cycles = %4d of %4d (%8.3f %%)\n",
+        ////    (unsigned long long)pic_calls,
+        ////    (unsigned long long)pic_events,
+        ////    (double)pic_events / (double)pic_calls,
+        ////    (int)pic_out_of_cycles,
+        ////    (int)pic_out_of_cycles_with_pending_ticks_remain,
+        ////    (int)pic_limit_cycles,
+        ////    (int)1000 - pic_out_of_cycles,
+        ////    ((double)pic_limit_cycles / (double)(1000 - pic_out_of_cycles) * 100.0)
+        ////);
+        //sprintf(buf,
+        //    "[PIC_RunQueue] calls = %llu, events = %llu, preempt = %4d (%d), limit_cycles = %4d of %4d (%8.3f %%)\n",
+        //    (unsigned long long)pic_calls,
+        //    (unsigned long long)pic_events,
+        //    //(double)pic_events / (double)pic_calls,
+        //    (int)pic_out_of_cycles,
+        //    (int)pic_out_of_cycles_with_pending_ticks_remain,
+        //    (int)pic_limit_cycles,
+        //    (int)1000 - pic_out_of_cycles,
+        //    ((double)pic_limit_cycles /
+        //    (double)(1000 - pic_out_of_cycles) * 100.0));
+        //OutputDebugStringA(buf);
+
+        // Reset statistics
+        pic_out_of_cycles = 0;
+        pic_out_of_cycles_with_pending_ticks_remain = 0;
+        pic_limit_cycles = 0;
+        pic_keep_cycles = 0;
+        pic_events = 0;
+    }
+
+    return result;
 }
 
 /* The TIMER Part */
@@ -839,6 +1340,11 @@ void TIMER_DelTickHandler(TIMER_TickHandler handler) {
 }
 
 void TIMER_AddTickHandler(TIMER_TickHandler handler) {
+
+    //LOG_MSG("JBO: TIMER_AddTick: PIC_Ticks=%llu adding CPU_CycleMax=%ld",
+    //    (unsigned long long)PIC_Ticks,
+    //    (long)CPU_CycleMax);
+
     TickerBlock * newticker=new TickerBlock;
     newticker->next=firstticker;
     newticker->handler=handler;
@@ -853,6 +1359,8 @@ static unsigned long PIC_tickstart = 0;
 extern void GFX_SetTitle(int32_t cycles, int frameskip, Bits timing, bool paused);
 void TIMER_AddTick(void) {
     /* Setup new amount of cycles for PIC */
+    CPU_CycleLeft = CPU_CycleMax;
+    CPU_Cycles = 0;
     PIC_Ticks++;
     if ((PIC_Ticks&0x3fff) == 0) {
         unsigned long ticks = GetTicks();
@@ -861,12 +1369,12 @@ void TIMER_AddTick(void) {
         PIC_benchstart = ticks;
         PIC_tickstart = PIC_Ticks;
     }
-    CPU_CycleLeft += CPU_CycleMax + CPU_Cycles;
-    CPU_Cycles = 0;
+    //CPU_CycleLeft += CPU_CycleMax + CPU_Cycles;
+    //CPU_Cycles = 0;
 
-    /* timeout */
-    if (time_limit_ms != 0 && PIC_Ticks >= time_limit_ms)
-        throw int(1);
+    ///* timeout */
+    //if (time_limit_ms != 0 && PIC_Ticks >= time_limit_ms)
+    //    throw int(1);
 
     /* Go through the list of scheduled events and lower their index with 1000 */
     PICEntry * entry=pic_queue.next_entry;
@@ -1177,7 +1685,7 @@ const void *pic_state_event_table[] = {
 	VGA_VerticalTimer_PIC_Event,
 	fmport_a_pic_event_PIC_Event,
 	fmport_b_pic_event_PIC_Event,
-	PIC_IRQCheckDelayed_PIC_Event,
+	//PIC_IRQCheckDelayed_PIC_Event,
 
 	//NE2000_TX_Event_PIC_Event,
 };

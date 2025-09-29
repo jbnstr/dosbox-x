@@ -218,6 +218,11 @@ bool CPU_CycleAutoAdjust = false;
 bool CPU_SkipCycleAutoAdjust = false;
 unsigned char CPU_AutoDetermineMode = 0;
 
+
+uint64_t g_jbo_halt_counter = 0;
+uint64_t g_jbo_halt_decode_counter = 0;
+uint64_t g_jbo_cpu_core_counter = 0;
+
 unsigned char CPU_ArchitectureType = CPU_ARCHTYPE_MIXED;
 unsigned char FPU_ArchitectureType = FPU_ARCHTYPE_BEST;
 
@@ -3227,6 +3232,9 @@ bool CPU_DynamicCoreCannotUseCPPExceptions(void) {
 }
 
 Bits HLT_Decode(void) {
+
+    g_jbo_halt_decode_counter++;
+
 	/* Once an interrupt occurs, it should change cpu core */
 	if (reg_eip!=cpu.hlt.eip || SegValue(cs) != cpu.hlt.cs) {
 		cpudecoder=cpu.hlt.old_decoder;
@@ -3246,6 +3254,8 @@ void CPU_HLT(uint32_t oldeip) {
 	 * it back when finished, setting cpudecoder to HLT_Decode while already HLT_Decode effectively
 	 * hangs DOSBox-X and makes it complete unresponsive. Don't want that! */
 	if (cpudecoder == &HLT_Decode) E_Exit("CPU_HLT attempted to set HLT_Decode while CPU decoder already HLT_Decode.\n\nIf you see this message while installing FreeDOS, please use the normal CPU core.");
+
+    g_jbo_halt_counter++;
 
 	reg_eip=oldeip;
 	CPU_IODelayRemoved += CPU_Cycles;

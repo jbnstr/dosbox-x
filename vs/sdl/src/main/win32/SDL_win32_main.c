@@ -10,6 +10,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+
 #ifdef _WIN32_WCE
 # define DIR_SEPERATOR TEXT("\\")
 # undef _getcwd
@@ -309,6 +312,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR szCmdLine, int sw)
 	char *bufp;
 	size_t nLen;
 #endif
+
+
+    SymInitialize(GetCurrentProcess(), NULL, TRUE);
+
 
 	/* Start up DDHELP.EXE before opening any files, so DDHELP doesn't
 	   keep them open.  This is a hack.. hopefully it will be fixed 

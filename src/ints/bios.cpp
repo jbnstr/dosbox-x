@@ -2845,7 +2845,7 @@ static void WriteCmosByte (Bitu index, Bitu val) {
 }
 
 static bool RtcUpdateDone () {
-    while ((ReadCmosByte(0x0a) & 0x80) != 0) CALLBACK_Idle();
+    //while ((ReadCmosByte(0x0a) & 0x80) != 0) CALLBACK_Idle();
     return true;            // cannot fail in DOSbox
 }
 
@@ -2887,7 +2887,7 @@ static Bitu INT1A_Handler(void) {
 	    /* 2023/10/06 - Let interrupts and CPU cycles catch up and the RTC clock a chance to tick. This is needed for
 	     * "Pizza Tycoon" which appears to start by running in a loop reading time from the BIOS and writing
 	     * time to INT 21h in a loop until the second value changes. */
-            for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
+            //for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
         }
         CALLBACK_SCF(false);
         break;
@@ -2902,7 +2902,7 @@ static Bitu INT1A_Handler(void) {
 	    /* 2023/10/06 - Let interrupts and CPU cycles catch up and the RTC clock a chance to tick. This is needed for
 	     * "Pizza Tycoon" which appears to start by running in a loop reading time from the BIOS and writing
 	     * time to INT 21h in a loop until the second value changes. */
-            for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
+            //for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
         }
         break;
     case 0x04:  /* GET REAL-TIME ClOCK DATE  (AT,XT286,PS) */
@@ -2915,7 +2915,7 @@ static Bitu INT1A_Handler(void) {
 	    /* 2023/10/06 - Let interrupts and CPU cycles catch up and the RTC clock a chance to tick. This is needed for
 	     * "Pizza Tycoon" which appears to start by running in a loop reading time from the BIOS and writing
 	     * time to INT 21h in a loop until the second value changes. */
-            for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
+            //for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
         }
         CALLBACK_SCF(false);
         break;
@@ -2931,7 +2931,7 @@ static Bitu INT1A_Handler(void) {
 	    /* 2023/10/06 - Let interrupts and CPU cycles catch up and the RTC clock a chance to tick. This is needed for
 	     * "Pizza Tycoon" which appears to start by running in a loop reading time from the BIOS and writing
 	     * time to INT 21h in a loop until the second value changes. */
-            for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
+            //for (unsigned int c=0;c < 4;c++) CALLBACK_Idle();
         }
         break;
     case 0x80:  /* Pcjr Setup Sound Multiplexer */
@@ -4455,10 +4455,10 @@ static Bitu INT18_PC98_Handler(void) {
             // The interrupt does NOT cancel the vertical retrace interrupt. Some games
             // (Rusty) will not work properly if this call cancels the vertical retrace
             // interrupt.
-            while (!(IO_ReadB(0x60) & 0x20/*vertical retrace*/)) {
-                void CALLBACK_Idle(void);
-                CALLBACK_Idle();
-            }
+            //while (!(IO_ReadB(0x60) & 0x20/*vertical retrace*/)) {
+            //    void CALLBACK_Idle(void);
+            //    CALLBACK_Idle();
+            //}
 
             pc98_gdc[GDC_MASTER].force_fifo_complete();
             pc98_gdc[GDC_SLAVE].force_fifo_complete();

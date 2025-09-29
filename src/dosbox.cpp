@@ -45,12 +45,14 @@
  *      actual leaks among the noise and to patch them up. Thus, "valgrind hunting" --J.C. */
 
 #include <assert.h>
+#include <cassert>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <ctime>
 #include <unistd.h>
+#include <chrono>
 #include "dosbox.h"
 #include "debug.h"
 #include "cpu.h"
@@ -79,6 +81,10 @@
 #include "parport.h"
 #include "keyboard.h"
 #include "clockdomain.h"
+
+
+#include "jbo_dbg_trace.h"
+
 
 #if __APPLE__ && __MAC_OS_X_VERSION_MIN_REQUIRED < 101200
 /* FIX_ME: A workaround to avoid build error. Change version to 101300 if error occurs for Sierra (10.12) */
@@ -301,7 +307,7 @@ std::string         VGA_BIOS_rom;
 
 uint32_t                  emulator_speed = 100;
 
-static uint32_t           ticksRemain;
+/*static*/ uint32_t           ticksRemain;
 static uint32_t           ticksRemainSpeedFrac;
 static uint32_t           ticksLast;
 static uint32_t           ticksLastFramecounter;
@@ -311,6 +317,9 @@ static uint32_t           ticksAdded;
 static uint32_t           Ticks = 0;
 extern double           rtdelta;
 static LoopHandler*     loop;
+
+// JBO
+static uint64_t         ticksLastUs;
 
 void increaseticks(), makestdcp950table(), makeseacp951table();
 
@@ -406,6 +415,7 @@ unsigned long long update_clockdom_from_now(ClockDomain &dst) {
 }
 
 #include "paging.h"
+#include <thread>
 
 extern bool rom_bios_vptable_enable;
 extern bool rom_bios_8x8_cga_font;
@@ -425,6 +435,13 @@ extern bool DOSBox_Paused(), isDBCSCP(), InitCodePage();
 static Uint32 SDL_ticks_last = 0,SDL_ticks_next = 0;
 
 static Bitu Normal_Loop(void) {
+
+    // Debug counters
+    //static uint64_t total_loops = 0;
+    //static uint64_t total_cycles = 0;
+    //static uint64_t last_report = 0;
+
+
     bool saved_allow = dosbox_allow_nonrecursive_page_fault;
     Bits ret;
 
@@ -462,12 +479,43 @@ static Bitu Normal_Loop(void) {
     try {
         while (1) {
             if (PIC_RunQueue()) {
+                // we still have cycles to burn, execute more instructions
+
                 /* now is the time to check for the NMI (Non-maskable interrupt) */
                 CPU_Check_NMI();
 
                 saved_allow = dosbox_allow_nonrecursive_page_fault;
                 dosbox_allow_nonrecursive_page_fault = true;
+
                 ret = (*cpudecoder)();
+
+                //auto before_cycles = CPU_CycleLeft;
+                //
+                //int ret = (*cpudecoder)();
+                //
+                //auto after_cycles = CPU_CycleLeft;
+                //
+                //int executed = (int)(before_cycles - after_cycles);
+                //if(executed < 0) executed = 0;  // safety
+                //
+                //total_loops++;
+                //total_cycles += executed;
+                //
+                //// report every 1000 iterations
+                //if(total_loops - last_report >= 1000)
+                //{
+                //    char buf[256];
+                //    sprintf(buf,
+                //        "JBO: Normal_Loop stats: total_loops=%I64u total_cycles=%I64u avg_cycles_per_loop=%.1f CPU_CycleMax=%I64d CPU_CycleLeft=%I64d\n",
+                //        (unsigned long long)total_loops,
+                //        (unsigned long long)total_cycles,
+                //        (double)total_cycles / (double)total_loops,
+                //        (long long)CPU_CycleMax,
+                //        (long long)CPU_CycleLeft);
+                //    OutputDebugStringA(buf);
+                //    last_report = total_loops;
+                //}
+
                 dosbox_allow_nonrecursive_page_fault = saved_allow;
 
                 if (GCC_UNLIKELY(ret<0))
@@ -507,9 +555,18 @@ static Bitu Normal_Loop(void) {
                     return 0;
 #endif
             } else {
+                // out of cycles, don't execute any more instructions
+                // but do handle events, timer ticks, etc.
+
                 GFX_Events();
+
                 if (DOSBox_Paused() == false && ticksRemain > 0) {
-                    TIMER_AddTick();
+                    TIMER_AddTick(); // called once per emulated millisecond
+                        // does:
+                        //      CPU_CycleLeft += CPU_CycleMax + CPU_Cycles;
+                        //      CPU_Cycles = 0;
+                        // so that PIC_RunQueue() will return true next time???
+                        // reduces the index on scheduled PIC events by 1 (each entry’s index is in millisecond units),
                     ticksRemain--;
                 } else {
                     increaseticks();
@@ -558,7 +615,836 @@ static Bitu Normal_Loop(void) {
 	return 0;
 }
 
-void increaseticks() { //Make it return ticksRemain and set it in the function above to remove the global variable.
+static const bool g_jbo_log = false;
+static const bool g_jbo_cpu_log  = true;
+//static char dbg_cpu_0[128] = {};
+
+static uint64_t count_loop_calls = 0;
+static uint64_t count_cpu_branch = 0;
+static uint64_t count_ticks_branch = 0;
+
+static unsigned recursion_level = 0;
+static unsigned ticks_budget = 0;
+static unsigned loop_cycles_consumed = 0;
+
+static Bitu Normal_Loop_Like_Staging(void)
+{
+    if(!menu.hidecycles || menu.showrt)
+    { /* sdlmain.cpp/render.cpp doesn't even maintain the frames count when hiding cycles! */
+        uint32_t ticksNew = GetTicks();
+        if(ticksNew >= Ticks)
+        {
+            uint32_t interval = ticksNew - ticksLastFramecounter;
+            double rtnow = PIC_FullIndex();
+
+            if(interval == 0) interval = 1; // avoid divide by zero
+
+            rtdelta = rtnow - ticksLastRTtime;
+            rtdelta = (rtdelta * 1000) / interval;
+
+            ticksLastRTtime = rtnow;
+            ticksLastFramecounter = Ticks;
+            Ticks = ticksNew + 500;     // next update in 500ms
+            frames = (frames * 1000) / interval; // compensate for interval, be more exact (FIXME: so can we adjust for fractional frame rates)
+            GFX_SetTitle((int32_t)CPU_CycleMax, -1, -1, false);
+            frames = 0;
+        }
+    }
+
+    if(control->opt_print_ticks)
+    {
+        Uint32 now = SDL_GetTicks();
+
+        if(now >= SDL_ticks_next || now < SDL_ticks_last)
+        {
+            LOG_MSG("Tick report: SDL=%lu emu=%.6f", (unsigned long)now, (double)PIC_FullIndex());
+            SDL_ticks_next = now + 1000;
+        }
+
+        SDL_ticks_last = now;
+    }
+
+    count_loop_calls++;
+    recursion_level++;
+
+    Bits ret;
+    Bitu loop_result = 0;
+
+    // Vector to store the triplets
+    static std::vector<std::tuple<int32_t, double, Bitu, Bits, uint64_t>> cycle_data;
+    static uint64_t last_cpudecoder_time = 0;
+    static bool collect_cpu_batch = false;
+
+    while(true)
+    {
+        if(PIC_RunQueue())
+        {
+            /* now is the time to check for the NMI (Non-maskable interrupt) */
+            //CPU_Check_NMI();
+
+            count_cpu_branch++;
+
+            auto fi = PIC_FullIndex();
+            if(count_cpu_branch == 1 && fi > 3000)
+            {
+                collect_cpu_batch = true;
+            }
+
+            //assert((CPU_Cycles + CPU_CycleLeft) <= CPU_CycleMax);
+
+            auto const before_cycles = CPU_Cycles;
+            auto const before_cycles_left = CPU_CycleLeft;
+
+            // Get timestamp before cpudecoder call
+            auto current_time = GetTicksUs();
+
+            ret = (*cpudecoder)();
+
+            // Calculate delta if this isn't the first call
+            uint64_t delta_us = 0;
+            if(last_cpudecoder_time != 0)
+            {
+                delta_us = current_time - last_cpudecoder_time;
+            }
+            last_cpudecoder_time = current_time;
+
+            auto delta_cycles = (before_cycles - CPU_Cycles) + (before_cycles_left - CPU_CycleLeft);
+
+            loop_cycles_consumed += delta_cycles;
+
+            if(collect_cpu_batch)
+            {
+                // Store the triplet if PIC_RunQueue() returned true
+                auto cycles_not_done_yet = PIC_TickIndexND();
+                cycle_data.emplace_back(cycles_not_done_yet,
+                    PIC_TickIndex(),
+                    delta_cycles,
+                    ret,
+                    delta_us);
+            }
+
+            if(g_jbo_log && g_jbo_cpu_log)
+            {
+                JBO_DBG_TRACE("[cpu] ret = %2d | C: %5lld %+5lld = %5lld | cleft: %5lld %+5lld = %5lld\n",
+                    (int)ret,
+                    (long long)before_cycles,
+                    (long long)CPU_Cycles - before_cycles,
+                    (long long)CPU_Cycles,
+
+                    (long long)before_cycles_left,
+                    (long long)CPU_CycleLeft - before_cycles_left,
+                    (long long)CPU_CycleLeft
+                );
+
+                //sprintf(dbg_cpu_0,
+                //    "cpudecoder run: ret = %2d | bcycles = %5lld, d1 = %5lld | bcycles_left = %5lld, d2 = %5lld\n",
+                //    (int)ret,
+                //    (long long)before_cycles,
+                //    (long long)CPU_Cycles - before_cycles,
+                //
+                //    (long long)before_cycles_left,
+                //    (long long)CPU_CycleLeft - before_cycles_left
+                //);
+                //OutputDebugStringA(dbg_cpu_0);
+            }
+
+            //auto t1 = std::chrono::high_resolution_clock::now();
+            //ret = (*cpudecoder)();
+            //auto t2 = std::chrono::high_resolution_clock::now();
+            //auto dur = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+            //sprintf(dbg_cpu_0, "cpudecoder run: ret=%2d dur_us=%2lld CPU_Cycles=%5lld CPU_CycleLeft=%5lld\n", (int)ret, (long long)dur, (long long)CPU_Cycles, (long long)CPU_CycleLeft);
+            //OutputDebugStringA(dbg_cpu_0);
+
+            if(GCC_UNLIKELY(ret < 0))
+            {
+                //return 1;
+                loop_result = 1;
+                goto done;
+            }
+
+            // JBO
+            extern long long CallBack_Count[CB_MAX];
+            CallBack_Count[ret]++;
+
+            //int aap = 0;
+            //switch(ret)
+            //{
+            //case 1: // stop_handler
+            //    // this is a special case, we want to return to the main loop
+            //    aap = 1;
+            //    break;
+            //case 2: // idle_handler
+            //    aap = 2;
+            //    break;
+            //case 37: // INT10_Handler
+            //    aap = 37;
+            //    break;
+            //case 46: // INT16_Handler: Programs, would use INT 16h to interact with the keyboard, such as checking for keystrokes or reading characters from the keyboard buffer
+            //    aap = 46;
+            //    break;
+            //default:
+            //    break;
+            //}
+
+            if(ret > 0)
+            {
+                if(GCC_UNLIKELY((unsigned int)ret >= CB_MAX))
+                {
+                    //return 0;
+                    loop_result = 0;
+                    goto done;
+                }
+
+                // JBO callback magic, heeft invloed op IO_USEC_read_delay en IO_USEC_write_delay ???
+                extern unsigned int last_callback;
+                unsigned int p_last_callback = last_callback;
+                last_callback = (unsigned int)ret;
+
+                Bitu callback_result = (*CallBack_Handlers[ret])();
+
+                last_callback = p_last_callback;
+
+
+                if(GCC_UNLIKELY(callback_result > 0U))
+                {
+                    //return callback_result;
+                    loop_result = callback_result;
+                    goto done;
+                }
+            }
+        }
+        else
+        {
+            count_ticks_branch++;
+
+            if(0 && !cycle_data.empty())
+            {
+                JBO_DBG_TRACE("END_OF_TICK\n");
+                for(const auto& triplet : cycle_data)
+                {
+                    JBO_DBG_TRACE("%5d, %f, %3u,%d,%llu\n",
+                        std::get<0>(triplet),  // cycles_not_done_yet	
+                        std::get<1>(triplet),  // percent cycles completed within 1 ms tick
+                        std::get<2>(triplet),  // delta_cycles
+                        std::get<3>(triplet),  // ret
+                        std::get<4>(triplet)); // delta_us
+                }
+                cycle_data.clear(); // Clear the vector after dumping
+                g_jbo_cpu_core_counter = 0;
+            }
+
+            GFX_Events();
+
+            if(/*DOSBox_Paused() == false &&*/ ticksRemain > 0) {
+                if(0 || g_jbo_log)
+                {
+                    JBO_DBG_TRACE("[loop] ticksRemain > 0 (%2u)\n", (uint32_t)ticksRemain);
+                }
+                TIMER_AddTick();
+                --ticksRemain;
+            } else {
+
+                static uint64_t last_call = 0;
+                auto now = GetTicksUs();
+                auto delta = now - last_call;
+                last_call = now;
+
+                //// Dump the vector data when ticks.remain == 0
+                //if(!cycle_data.empty())
+                //{
+                //    for(const auto& triplet : cycle_data)
+                //    {
+                //        JBO_DBG_TRACE("%llu, %5u,%d,%llu\n",
+                //            std::get<0>(triplet), // current_time
+                //            std::get<1>(triplet), // delta_cycles
+                //            std::get<2>(triplet), // ret
+                //            std::get<3>(triplet)); // delta_us
+                //    }
+                //    cycle_data.clear(); // Clear the vector after dumping
+                //}
+
+                //JBO_DBG_TRACE("[normal_loop] %6llu, dt = %6llu us %s, cycles_max = %d, ticks_budget = %2lld, cycles_consumed = %5u, avg_cycles_per_tick = %5u, loop_calls = %lld, cpu_branch = %lld, ticks_branch = %lld, recursion_level = %u\n",
+                //    now,
+                //    (unsigned long long)delta,
+                //    delta < 1000 ? "(<1ms)" : "      ",
+                //    CPU_CycleMax,
+                //    (long long)ticks_budget,
+                //    loop_cycles_consumed,
+                //    loop_cycles_consumed / (ticks_budget > 0 ? ticks_budget : 1),
+                //    (long long)count_loop_calls,
+                //    (long long)count_cpu_branch,
+                //    (long long)count_ticks_branch,
+                //    recursion_level - 1
+                //);
+
+                if(0 && delta < 1000)
+                { // less than 1 ms
+                    JBO_DBG_TRACE("[warning] calling increaseticks again after %lld us\n", (long long)delta);
+                }
+
+                loop_cycles_consumed = 0;
+                count_loop_calls = 0;
+                count_cpu_branch = 0;
+                count_ticks_branch = 0;
+
+                increaseticks();
+                ticks_budget = ticksRemain;
+
+                //return 0;
+                loop_result = 0;
+                goto done;
+            }
+        }
+    }
+
+done:
+
+    --recursion_level;
+    return loop_result;
+}
+
+inline int ifloor(double x)
+{
+    assert(std::isfinite(x));
+    assert(x >= (std::numeric_limits<int>::min)());
+    assert(x <= (std::numeric_limits<int>::max)());
+    return static_cast<int>(floor(x));
+}
+
+template <typename cast_t, typename check_t>
+constexpr cast_t check_cast(const check_t in)
+{
+    // Ensure the two types are integers, can't handle floats/doubles
+    static_assert(std::numeric_limits<cast_t>::is_integer,
+        "The casting type must be an integer type");
+    static_assert(std::numeric_limits<check_t>::is_integer,
+        "The argument must be an integer type");
+
+    //// ensure the inbound value is within the limits of the casting type
+    //assert(std::is_unsigned_v<check_t> ||
+    //    static_cast<next_int_t<check_t>>(in) >=
+    //    static_cast<next_int_t<cast_t>>(
+    //        std::numeric_limits<cast_t>::min()));
+
+    //assert(sizeof(check_t) < sizeof(cast_t) ||
+    //    static_cast<next_int_t<check_t>>(in) <=
+    //    static_cast<next_int_t<cast_t>>(
+    //        std::numeric_limits<cast_t>::max()));
+
+    return static_cast<cast_t>(in);
+}
+
+constexpr auto auto_cpu_cycles_min = 200;
+constexpr auto CpuCyclesMax = 2'000'000;
+constexpr auto MicrosInMillisecond = 1000;
+
+extern uint64_t pic_calls;
+extern uint64_t pic_events;
+extern uint64_t pic_out_of_cycles;
+extern uint64_t pic_limit_cycles;
+extern uint64_t pic_keep_cycles;
+
+void increaseticks_chatgpt()
+{
+    // Fast-forward mode
+    if(ticksLocked)
+    {
+        ticksRemain = 5;
+        ticksLast = GetTicks();
+        ticksAdded = 0;
+        ticksDone = 0;
+        ticksScheduled = 0;
+        return;
+    }
+
+    auto jbo_ticksScheduled_before = ticksScheduled;
+    auto jbo_ticksAdded_before = ticksAdded;
+    auto jbo_ticksDone_before = ticksDone;
+
+    ticksScheduled += ticksAdded;
+
+    static int64_t us_accumulator = 0;
+
+    const auto now_us = GetTicksUs();
+    const auto elapsed_us = now_us - ticksLastUs;  // <-- use new ticksLastUs
+    ticksLastUs = now_us;
+
+    us_accumulator += elapsed_us;
+
+    // Convert whole ms into ticks
+    if(us_accumulator > MicrosInMillisecond)
+    {
+        // Whole ms from accumulated µs
+        const auto gained_ticks = us_accumulator / MicrosInMillisecond;
+        us_accumulator %= MicrosInMillisecond;
+
+        ticksRemain = gained_ticks;
+        ticksAdded = gained_ticks;
+        ticksDone += gained_ticks;
+
+        if(g_jbo_log)
+        {
+            jbo_dbg_trace("[increaseticks] gained=%d ms, elapsed_us=%lld, accum_left=%lld | "
+                "ticksScheduled = %u + %u = %u, ticksDone = %u + %u = %u, ticksRemain = %u\n",
+                (int)gained_ticks,
+                (long long)elapsed_us,
+                (long long)us_accumulator,
+                jbo_ticksScheduled_before,
+                jbo_ticksAdded_before,
+                ticksScheduled,
+                jbo_ticksDone_before,
+                gained_ticks,
+                ticksDone,
+                ticksRemain);
+        }
+    }
+    else
+    {
+        ticksRemain = 0;
+        ticksAdded = 0;
+    }
+
+    // --- existing auto-cycle adjust block follows here ---
+}
+
+void increaseticks_2()
+{
+    // Fast-forward mode
+    if(ticksLocked)
+    {
+        ticksRemain = 5;
+        ticksLast = GetTicks();
+        ticksAdded = 0;
+        ticksDone = 0;
+        ticksScheduled = 0;
+        return;
+    }
+
+    static int64_t us_accumulator = 0;
+
+    const auto now_us = GetTicksUs();
+    const auto elapsed_us = now_us - ticksLastUs;  // <-- use new ticksLastUs
+    ticksLastUs = now_us;
+
+    us_accumulator += elapsed_us;
+
+    // Whole ms from accumulated µs
+    const auto gained_ticks = us_accumulator / MicrosInMillisecond;
+    us_accumulator %= MicrosInMillisecond;
+
+    auto jbo_ticksScheduled_before = ticksScheduled;
+    auto jbo_ticksAdded_before = ticksAdded;
+    auto jbo_ticksDone_before = ticksDone;
+
+    ticksScheduled += ticksAdded;
+
+    if(gained_ticks == 0)
+    {
+        // No whole ms yet -> nothing to do
+        ticksAdded = 0;
+        if(g_jbo_log)
+        {
+            jbo_dbg_trace("[increaseticks_sb] elapsed_us=%lld, accum=%lld -> no whole tick\n",
+                (long long)elapsed_us, (long long)us_accumulator);
+        }
+        return;
+    }
+
+    // Update emulator time
+    ticksRemain = gained_ticks;
+    ticksAdded = gained_ticks;
+    ticksDone += gained_ticks;
+
+    if(g_jbo_log)
+    {
+        jbo_dbg_trace("[increaseticks] gained=%d ms, elapsed_us=%lld, accum_left=%lld | "
+            "ticksScheduled = %u + %u = %u, ticksDone = %u + %u = %u, ticksRemain = %u\n",
+            (int)gained_ticks,
+            (long long)elapsed_us,
+            (long long)us_accumulator,
+            jbo_ticksScheduled_before,
+            jbo_ticksAdded_before,
+            ticksScheduled,
+            jbo_ticksDone_before,
+            gained_ticks,
+            ticksDone,
+            ticksRemain);
+    }
+
+    // --- existing auto-cycle adjust block follows here ---
+}
+
+void increaseticks()
+{
+    // For fast-forward mode
+    if(ticksLocked)
+    {
+        ticksRemain = 5;
+
+        // Reset any auto cycle guessing for this frame
+        ticksLast = GetTicks();
+        ticksAdded = 0;
+        ticksDone = 0;
+        ticksScheduled = 0;
+        return;
+    }
+
+    const auto ticks_new_us = GetTicksUs();
+    const auto ticks_new = ticks_new_us / MicrosInMillisecond;
+
+    auto dt = GetTicksDiff(ticks_new, ticksLast);
+
+    auto jbo_ticksScheduled_before = ticksScheduled;
+    auto jbo_ticksAdded_before = ticksAdded;
+    auto jbo_ticksDone_before = ticksDone;
+
+    ticksScheduled += ticksAdded; // + vorige delta
+
+    // staging: als ticksScheduled hele tijd 20: vorige delta is groot geweest en afgetopt op 20
+    //          er is veel werk verricht als er veel delta is
+    //
+    //static char dbg_0[128] = {};
+    ////sprintf(dbg_0, "[increaseticks] ticksLast = %d, ticks_new = %d (ticks_new <= ticksLast = %d)\n", ticksLast, ticks_new, (ticks_new <= ticksLast ? 1 : 0));
+    //sprintf(dbg_0, "[increaseticks] ticksLast = %d, ticks_new = %d, sleep? %d, ticksScheduled = %d, ticksAdded = %d\n",
+    //    ticksLast,
+    //    ticks_new,
+    //    (ticks_new <= ticksLast ? 1 : 0),
+    //    ticksScheduled,
+    //    ticksAdded
+    //    );
+    //OutputDebugStringA(dbg_0);
+
+    // Lower should not be possible, only equal
+    if(dt <= 0 /*ticks_new <= ticksLast*/)
+    {
+        ticksAdded = 0;
+
+        static int64_t cumulative_time_slept_us = 0;
+
+        constexpr auto sleep_duration = std::chrono::microseconds(1000);
+        std::this_thread::sleep_for(sleep_duration);
+
+        const auto time_slept_us = GetTicksUsSince(ticks_new_us);
+        cumulative_time_slept_us += time_slept_us;
+
+        // Update ticksDone with the total time spent sleeping
+        assert(cumulative_time_slept_us >= MicrosInMillisecond);
+        if(cumulative_time_slept_us >= MicrosInMillisecond)
+        {
+            // 1 tick == 1 millisecond
+            const auto cumulative_ticks_slept = cumulative_time_slept_us /
+                MicrosInMillisecond;
+            ticksDone -= cumulative_ticks_slept;
+
+            if(1 || g_jbo_log)
+            {
+                // sb = sleep branch
+                jbo_dbg_trace("[sleep] dt = %lld, ticksScheduled = %u + %u = %u, ticksDone = %u - %u = %u \n",
+                    (int64_t)dt,
+
+                    jbo_ticksScheduled_before,
+                    jbo_ticksAdded_before,
+                    ticksScheduled,
+
+                    jbo_ticksDone_before,
+                    cumulative_ticks_slept,
+                    ticksDone
+                );
+
+                //sprintf(dbg_0,
+                //    "[increaseticks] ticksScheduled = %3d, ticksDone = %2d ( - %2d), delta_t = %2d, pic_calls = %llu, pic_preempt = %llu\n",
+                //    ticksScheduled,
+                //    ticksDone,
+                //    cumulative_ticks_slept,
+                //    GetTicksDiff(ticks_new, ticksLast),
+                //    pic_calls,
+                //    pic_out_of_cycles
+                //);
+                //OutputDebugStringA(dbg_0);
+            }
+
+            // Keep the fractional microseconds part
+            cumulative_time_slept_us %= MicrosInMillisecond;
+        }
+        else
+        {
+            int aap = 0;
+            //sprintf(dbg_0, "[increaseticks] cumulative_time_slept_us = %d (MicrosInMillisecond - cumulative_time_slept_us = %d)\n", cumulative_time_slept_us, MicrosInMillisecond - cumulative_time_slept_us);
+            //OutputDebugStringA(dbg_0);
+        }
+
+        if(ticksDone < 0)
+        {
+            if(g_jbo_log)
+            {
+                jbo_dbg_trace("[increaseticks_sb] reset ticksDone to 0\n");
+            }
+            ticksDone = 0;
+        }
+
+        // If we do work this tick and sleep till the next tick, then
+        // ticksDone is decreased, despite the fact that work was done
+        // as well in this tick. Maybe make it depend on an extra
+        // parameter. What do we know: ticksRemain = 0 (condition to
+        // enter this function) ticks_new = time before sleeping
+
+        // Maybe keep track of slept time in this frame, and use slept
+        // and done as indicators, and take care of the fact there are
+        // frames that have both.
+
+        return;
+    }
+
+    // ticks_new > ticks.last
+    ticksRemain = dt; // GetTicksDiff(ticks_new, ticksLast);
+    ticksLast = ticks_new;
+    ticksDone += ticksRemain;
+
+    //if(g_jbo_log)
+    //{
+    //    sprintf(dbg_0,
+    //        "[increaseticks] ticksScheduled = %3d, ticksDone = %2d ( + %2d), pic_calls = %llu, pic_preempt = %llu\n",
+    //        ticksScheduled,
+    //        ticksDone,
+    //        ticksRemain,
+    //        pic_calls,
+    //        pic_out_of_cycles
+    //    );
+    //    OutputDebugStringA(dbg_0);
+    //}
+
+    if(ticksRemain > 20)
+    {
+        #if 0
+        LOG(LOG_MISC, LOG_ERROR)("large remain %d", ticksRemain);
+        #endif
+        ticksRemain = 20;
+    }
+
+    ticksAdded = ticksRemain;
+
+    if(g_jbo_log)
+    {
+        JBO_DBG_TRACE("[increaseticks] dt = %lld, ticksScheduled = %u + %u = %u, ticksDone = %u + %u = %u, ticksAdded = ticksRemain = %u\n",
+            (int64_t)dt,
+
+            jbo_ticksScheduled_before,
+            jbo_ticksAdded_before,
+            ticksScheduled,
+
+            jbo_ticksDone_before,
+            dt,
+            ticksDone,
+
+            ticksRemain
+        );
+    }
+
+    // Is the system in auto cycle guessing mode? If not, do nothing.
+    if(!CPU_CycleAutoAdjust)
+    {
+        return;
+    }
+
+    if(ticksScheduled >= 100 || ticksDone >= 100 ||
+        (ticksAdded > 15 && ticksScheduled >= 5))
+    {
+
+        if(ticksDone < 1)
+        {
+            // Protect against division by zero.
+            ticksDone = 1;
+        }
+
+        // Ratio we are aiming for is 100% usage
+        auto ratio = (ticksScheduled * (CPU_CyclePercUsed * 1024 / 100)) /
+            ticksDone;
+
+        // --- JBO BEGIN DEBUG LOGGING ---
+        if(g_jbo_log)
+        {
+            int next_entry_index = JBO_GetNextIndex();
+            auto index_nd = PIC_TickIndexND();
+            auto index = PIC_TickIndex();
+
+            jbo_dbg_trace("[increaseticks] ticksScheduled = %3d, ticksDone = %2d, CPU_CycleMax=%d CPU_Cycles=%d next_entry->index=%d tick_index_nd=%d tick_index=%f ratio=%d\n",
+                ticksScheduled,
+                ticksDone,
+                (int)CPU_CycleMax,
+                (int)CPU_Cycles,
+                next_entry_index,
+                (int)index_nd,
+                index,
+                ratio);
+
+            //static char dbg[256] = {};
+            //sprintf(dbg,
+            //    "[increaseticks] ticksScheduled = %3d, ticksDone = %2d, CPU_CycleMax=%d CPU_Cycles=%d next_entry->index=%d tick_index_nd=%d tick_index=%f ratio=%d\n",
+            //    ticksScheduled,
+            //    ticksDone,
+            //    (int)CPU_CycleMax,
+            //    (int)CPU_Cycles,
+            //    next_entry_index,
+            //    (int)index_nd,
+            //    index,
+            //    ratio);
+            //OutputDebugStringA(dbg);
+        }
+        // --- END DEBUG LOGGING ---
+
+        auto new_cycle_max = CPU_CycleMax;
+
+        auto cproc = static_cast<int64_t>(CPU_CycleMax) *
+            static_cast<int64_t>(ticksScheduled);
+
+        // Increase scope for logging
+        auto ratio_removed = 0.0;
+
+        // TODO This is full of magic constants with zero explanation.
+        // Where are they coming from, what do the signify, why these
+        // numbers and not some other numbers, etc.--there's lots of
+        // explaining to do here.
+
+        if(cproc > 0)
+        {
+            // Ignore the cycles added due to the IO delay code in
+            // order to have smoother auto cycle adjustments.
+            ratio_removed = static_cast<double>(CPU_IODelayRemoved) /
+                static_cast<double>(cproc);
+
+            if(ratio_removed < 1.0)
+            {
+                double ratio_not_removed = 1 - ratio_removed;
+                ratio = ifloor(static_cast<double>(ratio) *
+                    ratio_not_removed);
+
+                // Don't allow very high ratios; they can cause
+                // locking as we don't scale down for very low
+                // ratios. High ratios might be the result of
+                // timing resolution.
+                if(ticksScheduled >= 100 && ticksDone < 10 &&
+                    ratio > 16384)
+                {
+                    ratio = 16384;
+                }
+
+                // Limit the ratio even more when the cycles are
+                // already way above the realmode default.
+                if(ticksScheduled >= 100 && ticksDone < 10 &&
+                    ratio > 5120 && CPU_CycleMax > 50000)
+                {
+                    ratio = 5120;
+                }
+
+                // When downscaling multiple times in a row,
+                // ensure a minimum amount of downscaling
+                if(ticksAdded > 15 && ticksScheduled >= 5 &&
+                    ticksScheduled <= 20 && ratio > 800)
+                {
+                    ratio = 800;
+                }
+
+                if(ratio <= 1024)
+                {
+                    // Uncommenting the below line restores
+                    // the old formula: ratio_not_removed
+                    // = 1.0;
+
+                    auto r = (1.0 + ratio_not_removed) /
+                        (ratio_not_removed +
+                            1024.0 / (static_cast<double>(ratio)));
+
+                    new_cycle_max = static_cast<int>(CPU_CycleMax * r + 1);
+                }
+                else
+                {
+                    auto ratio_with_removed = static_cast<int64_t>(
+                        ((static_cast<double>(ratio) - 1024.0) *
+                            ratio_not_removed) +
+                        1024.0);
+
+                    auto cmax_scaled = check_cast<int64_t>(
+                        CPU_CycleMax * ratio_with_removed);
+
+                    new_cycle_max = static_cast<int>(
+                        1 + (CPU_CycleMax / 2) +
+                        cmax_scaled / 2048LL);
+                }
+            }
+        }
+
+        if(new_cycle_max < auto_cpu_cycles_min)
+        {
+            new_cycle_max = auto_cpu_cycles_min;
+        }
+
+        #if 0
+        LOG_INFO("CPU: cycles: curr %7d | new %7d | ratio %5d | done %3d | sched %3d | add %3d | rem %4.2f",
+            CPU_CycleMax,
+            new_cycle_max,
+            ratio,
+            ticksDone,
+            ticksScheduled,
+            ticksAdded,
+            ratio_removed);
+        #endif
+
+        // Ratios below 1% are considered to be dropouts due to
+        // temporary load imbalance, the cycles adjusting is skipped.
+        if(ratio > 10)
+        {
+
+            // Ratios below 12% along with a large time since the
+            // last update has taken place are most likely caused by
+            // heavy load through a different application, the
+            // cycles adjusting is skipped as well.
+            if((ratio > 120) || (ticksDone < 700))
+            {
+                CPU_CycleMax = new_cycle_max;
+
+                if(CPU_CycleLimit > 0)
+                {
+                    if(CPU_CycleMax > CPU_CycleLimit)
+                    {
+                        CPU_CycleMax = CPU_CycleLimit;
+                    }
+                }
+                else if(CPU_CycleMax > CpuCyclesMax)
+                {
+                    // Hardcoded limit if the limit wasn't
+                    // explicitly specified.
+                    CPU_CycleMax = CpuCyclesMax;
+                }
+            }
+        }
+
+        // Reset cycle guessing parameters.
+        CPU_IODelayRemoved = 0;
+        ticksDone = 0;
+        ticksScheduled = 0;
+
+    }
+    else if(ticksAdded > 15)
+    {
+        // ticksAdded > 15 but ticksScheduled < 5, lower the cycles
+        // but do not reset the scheduled/done ticks to take them into
+        // account during the next auto cycle adjustment.
+        CPU_CycleMax /= 3;
+
+        if(CPU_CycleMax < auto_cpu_cycles_min)
+        {
+            CPU_CycleMax = auto_cpu_cycles_min;
+        }
+
+        if(g_jbo_log)
+        {
+            jbo_dbg_trace("[increaseticks] delta > 15: CPU_CycleMax = %d\n",
+                CPU_CycleMax);
+        }
+    }
+}
+
+void increaseticks_Org() { //Make it return ticksRemain and set it in the function above to remove the global variable.
     static int32_t lastsleepDone = -1;
     static Bitu sleep1count = 0;
     if (GCC_UNLIKELY(ticksLocked)) { // For Fast Forward Mode
@@ -574,11 +1460,44 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
     uint32_t ticksNew = GetTicks();
     ticksScheduled += ticksAdded;
 
-    if (ticksNew <= ticksLast) { //lower should not be possible, only equal.
+
+    //// if cycles=fixed, bypass wall-clock pacing
+    //if(!CPU_CycleAutoAdjust)
+    //{
+    //    ticksRemain = 1000;   // hand out a big chunk
+    //    ticksAdded = ticksRemain;
+    //    ticksDone = 0;      // don't advance host time
+    //    ticksLast = ticksNew;
+    //    return;
+    //}
+
+
+    if (/*false &&*/ ticksNew <= ticksLast) { //lower should not be possible, only equal.
         ticksAdded = 0;
 
         if (!CPU_CycleAutoAdjust || CPU_SkipCycleAutoAdjust || sleep1count < 3) {
-            wrap_delay(1);
+            //wrap_delay(1);
+
+            static unsigned sleepcounter = 0;
+            //if((++sleepcounter % 20) == 0)  // drop 9, process 1
+            {
+
+                auto before = std::chrono::high_resolution_clock::now();
+                wrap_delay(1);
+                auto after = std::chrono::high_resolution_clock::now();
+                auto slept = std::chrono::duration_cast<std::chrono::milliseconds>(after - before).count();
+                //LOG_MSG("JBO: wrap_delay(1) slept_ms=%lld sleep1count=%u ticksDone=%d", (long long)slept, (unsigned)sleep1count, ticksDone);
+
+                if(slept > 2)
+                {
+                    static char debugBuffer[256] = {};
+                    wsprintfA(debugBuffer,
+                        "JBO: wrap_delay(1) slept_ms=%I64d sleep1count=%u ticksDone=%d\n",
+                        (long long)slept, (unsigned)sleep1count, ticksDone);
+                    OutputDebugStringA(debugBuffer);
+                }
+            }
+
         }
         else {
             /* Certain configurations always give an exact sleepingtime of 1, this causes problems due to the fact that
@@ -629,9 +1548,37 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
         return;
 
     if (ticksScheduled >= 250 || ticksDone >= 250 || (ticksAdded > 15 && ticksScheduled >= 5)) {
+
         if (ticksDone < 1) ticksDone = 1; // Protect against div by zero
+
+        //if(ticksDone < 20) ticksDone = 20;
+
         /* ratio we are aiming for is around 90% usage*/
         int32_t ratio = (int32_t)((ticksScheduled * (CPU_CyclePercUsed * 90 * 1024 / 100 / 100)) / ticksDone);
+
+        // --- JBO BEGIN DEBUG LOGGING ---
+        if(true)
+        {
+            int next_entry_index = JBO_GetNextIndex();
+            auto index_nd = PIC_TickIndexND();
+            auto index = PIC_TickIndex();
+
+            static char dbg[256] = {};
+            sprintf(dbg,
+                "[increaseticks] ticksScheduled=%d ticksDone=%d CPU_CycleMax=%d CPU_Cycles=%d next_entry->index=%d tick_index_nd=%d tick_index=%f ratio=%d\n",
+                ticksScheduled,
+                ticksDone,
+                (int)CPU_CycleMax,
+                (int)CPU_Cycles,
+                next_entry_index,
+                (int)index_nd,
+                index,
+                ratio);
+            OutputDebugStringA(dbg);
+        }
+        // --- END DEBUG LOGGING ---
+
+
         int32_t new_cmax = (int32_t)CPU_CycleMax;
         int64_t cproc = (int64_t)CPU_CycleMax * (int64_t)ticksScheduled;
         if (cproc > 0) {
@@ -654,6 +1601,8 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
                 if (ticksAdded > 15 && ticksScheduled >= 5 && ticksScheduled <= 20 && ratio > 800)
                     ratio = 800;
 
+
+
                 if (ratio <= 1024) {
                     // ratio_not_removed = 1.0; //enabling this restores the old formula
                     double r = (1.0 + ratio_not_removed) / (ratio_not_removed + 1024.0 / (static_cast<double>(ratio)));
@@ -664,6 +1613,23 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
                     int64_t cmax_scaled = (int64_t)CPU_CycleMax * ratio_with_removed;
                     new_cmax = (int32_t)(1 + (CPU_CycleMax >> 1) + cmax_scaled / (int64_t)2048);
                 }
+
+                //// --- JBO Patch: ignore high ratios completely ---
+                //if(ratio <= 1024)
+                //{
+                //    double r = 1.0 + (double)(ratio - 1024) / 2048.0;
+                //    new_cmax = (int32_t)(CPU_CycleMax * r);
+                //}
+                //else
+                //{
+                //    // High ratio detected, but ignore downscaling (host too fast)
+                //    // Keep CPU_CycleMax unchanged
+                //    new_cmax = (int32_t)CPU_CycleMax;
+                //}
+
+                //// Apply a safety floor so we never drop below "reasonable fast" mode
+                //if(new_cmax < 50000)
+                //    new_cmax = 50000;
             }
         }
 
@@ -721,7 +1687,8 @@ void DOSBOX_SetLoop(LoopHandler * handler) {
 }
 
 void DOSBOX_SetNormalLoop() {
-    loop=Normal_Loop;
+    //loop=Normal_Loop;
+    loop = Normal_Loop_Like_Staging;
 }
 
 //#define DEBUG_RECURSION
@@ -741,6 +1708,16 @@ void DOSBOX_RunMachine(void){
     if (runmachine_recursion++ != 0)
         LOG_MSG("RunMachine recursion");
 #endif
+
+    //CPU_CycleAutoAdjust = false;
+    //CPU_CycleMax = 200000;
+
+    //CPU_CycleAutoAdjust = false;
+    //CPU_SkipCycleAutoAdjust = true;
+    //CPU_CycleMax = 200000; // large
+
+    //ticksLocked = true;
+
 
     do {
         ret=(*loop)();
@@ -901,9 +1878,11 @@ void DOSBOX_InitTickLoop() {
     ticksLocked = section->Get_bool("turbo");
     ticksLastRTtime = 0;
     ticksLast = GetTicks();
+    ticksLastUs = GetTicksUs();
     ticksLastRTcounter = GetTicks();
     ticksLastFramecounter = GetTicks();
-    DOSBOX_SetLoop(&Normal_Loop);
+    //DOSBOX_SetLoop(&Normal_Loop);
+    DOSBOX_SetLoop(&Normal_Loop_Like_Staging);
 }
 
 void Init_VGABIOS() {

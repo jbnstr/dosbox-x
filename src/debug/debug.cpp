@@ -3490,6 +3490,14 @@ bool ParseCommand(char* str) {
         return true;
     }
 
+    if(command == "CALLBACKS2")
+    {
+        void JBO_DBG_CALLBACK_Dump(void);
+        JBO_DBG_CALLBACK_Dump();
+
+        return true;
+    }
+
     if (command == "INP" || command == "INB") {
         uint16_t port = (uint16_t)GetHexValue(found,found);
         uint8_t r = IO_ReadB(port);

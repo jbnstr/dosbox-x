@@ -243,6 +243,11 @@ extern uint32_t guest_msdos_LoL;
 extern uint16_t guest_msdos_mcb_chain;
 extern int boothax;
 
+
+extern uint64_t g_jbo_halt_counter;
+extern uint64_t g_jbo_halt_decode_counter;
+extern uint64_t g_jbo_cpu_core_counter;
+
 /* C++11 user-defined literal, to help with byte units */
 typedef unsigned long long bytecount_t;
 
@@ -481,4 +486,3 @@ int _wmkdir_p(const wchar_t *pathname);
 #else
 int mkdir_p(const char *pathname, mode_t mode);
 #endif
-

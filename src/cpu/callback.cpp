@@ -29,6 +29,14 @@
 # include <emscripten.h>
 #endif
 
+#define _WIN32_WINNT 0x0A00 // or higher, e.g., 0x0600 for Vista, 0x0A00 for Windows 10
+#include <windows.h>
+#include <winnt.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+
+
+
 uint16_t CB_SEG=0,CB_SOFFSET=0;
 extern Bitu vm86_fake_io_seg;
 extern Bitu vm86_fake_io_off;
@@ -42,6 +50,8 @@ unsigned int last_callback = 0;
 
 CallBack_Handler CallBack_Handlers[CB_MAX] = {NULL};
 char* CallBack_Description[CB_MAX] = {NULL};
+// JBO
+long long CallBack_Count[CB_MAX] = {};
 
 Bitu call_stop,call_default;
 uint8_t call_idle;
@@ -64,6 +74,67 @@ void DBG_CALLBACK_Dump(void) {
             CallBack_Description[i] != NULL ? CallBack_Description[i] : "");
     }
 	LOG_MSG("--------------");
+}
+
+//void JBO_DBG_CALLBACK_Dump(void)
+//{
+//    char buffer[1024]{};
+//
+//    auto offset = sprintf(buffer, "Callback counts (non-zero only):\n");
+//    offset += sprintf(buffer + offset, "--------------\n");
+//
+//    for(Bitu i = 0; i < CB_MAX; i++)
+//    {
+//        if(CallBack_Handlers[i] == &illegal_handler)
+//            continue;
+//
+//        offset += sprintf(buffer + offset, "  [%u] count=%lld desc='%s'\n",
+//            (unsigned int)i,
+//            CallBack_Count[i],
+//            CallBack_Description[i] != NULL ? CallBack_Description[i] : "");
+//    }
+//    sprintf(buffer + offset, "--------------\n");
+//    OutputDebugStringA(buffer);
+//}
+
+#include <string>
+
+void JBO_DBG_CALLBACK_Dump(void)
+{
+    std::string output;
+    output.reserve(4096); // Pre-allocate memory for efficiency
+
+    output += "Callback counts (non-zero only):\n";
+    output += "--------------\n";
+
+    output += "Description; ID;   Count\n";
+    for(Bitu i = 0; i < CB_MAX; i++)
+    {
+        if(CallBack_Handlers[i] == &illegal_handler || CallBack_Count[i] == 0)
+            continue;
+
+        const char* description = CallBack_Description[i] != nullptr ?
+            CallBack_Description[i] : "(no description)";
+
+        char line[256];
+        //snprintf(line, sizeof(line), "  [%2u] count=%7lld desc='%s'\n",
+
+        //snprintf(line, sizeof(line), "  %2u; %7lld; %s\n",
+        //    static_cast<unsigned int>(i),
+        //    CallBack_Count[i],
+        //    description);
+
+        snprintf(line, sizeof(line), "  %s; %2u; %7lld\n",
+            description,
+            static_cast<unsigned int>(i),
+            CallBack_Count[i]
+        );
+
+        output += line;
+    }
+
+    output += "--------------\n";
+    OutputDebugStringA(output.c_str());
 }
 
 void CALLBACK_Dump(void) {
@@ -108,11 +179,75 @@ void CALLBACK_DeAllocate(Bitu in) {
 }
 
 
+
+// JBO
+
+
+static SYMBOL_INFO* g_symbol = (SYMBOL_INFO*)malloc(sizeof(SYMBOL_INFO) + 256);
+
+void log_call_stack()
+{
+    void* stack[10];
+    USHORT frames = CaptureStackBackTrace(1, 10, stack, NULL); // Skip 1 frame (this function)
+
+    for(USHORT i = 0; i < frames; i++)
+    {
+        char func_name[256] = "<unknown>";
+        DWORD64 displacement = 0;
+
+        memset(g_symbol, 0, sizeof(SYMBOL_INFO) + 256);
+        g_symbol->MaxNameLen = 255;
+        g_symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+
+        if(SymFromAddr(GetCurrentProcess(), (DWORD64)(uintptr_t)stack[i], &displacement, g_symbol))
+        {
+            strncpy(func_name, g_symbol->Name, sizeof(func_name) - 1);
+            func_name[sizeof(func_name) - 1] = '\0';
+        }
+
+        char dbg[512];
+        sprintf(dbg, "  [%d] %s (%p)\n", i, func_name, stack[i]);
+        OutputDebugStringA(dbg);
+    }
+}
+
 void CALLBACK_Idle(void) {
 #if C_EMSCRIPTEN
     void GFX_Events();
     GFX_Events();
 #endif
+
+    // --- BEGIN DEBUG LOGGING ---
+
+    log_call_stack();
+
+    if(0 /*g_trace_active*/) // Or whatever condition you want to use
+    {
+        // Get the return address (caller of CALLBACK_Idle)
+        void* returnAddress = _ReturnAddress();
+
+        char caller_name[256] = "<unknown>";
+        DWORD64 displacement = 0;
+
+        // Prepare SYMBOL_INFO structure
+        memset(g_symbol, 0, sizeof(SYMBOL_INFO) + 256);
+        g_symbol->MaxNameLen = 255;
+        g_symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+
+        // Resolve the return address to a symbol name
+        if(SymFromAddr(GetCurrentProcess(), (DWORD64)(uintptr_t)returnAddress, &displacement, g_symbol))
+        {
+            strncpy(caller_name, g_symbol->Name, sizeof(caller_name) - 1);
+            caller_name[sizeof(caller_name) - 1] = '\0';
+        }
+
+        char dbg[512];
+        sprintf(dbg, "[CALLBACK_Idle] called by: %s (return address: %p)\n",
+            caller_name, returnAddress);
+        OutputDebugStringA(dbg);
+    }
+    // --- END DEBUG LOGGING ---
+
 
 /* this makes the cpu execute instructions to handle irq's and then come back */
 	Bitu oldIF=GETFLAG(IF);
@@ -156,7 +291,7 @@ static Bitu default_handler(void) {
 }
 
 static Bitu stop_handler(void) {
-	return CBRET_STOP;
+    return CBRET_STOP;
 }
 
 Bitu FillFlags(void);

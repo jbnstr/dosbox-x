@@ -6075,6 +6075,11 @@ void GFX_Events() {
         }
     }
 #else /* SDL 1.x---------------------------------- */
+
+    //static unsigned counter = 0;
+    //if ((++counter % 20) != 0)  // drop 9, process 1
+    //    return;
+
     SDL_Event event;
 #if defined (REDUCE_JOYSTICK_POLLING)
     static uint32_t poll_delay=0;
@@ -6245,9 +6250,10 @@ void GFX_Events() {
                         SetPriority(sdl.priority.nofocus);
                         GFX_LosingFocus();
 
-                        if( sdl.priority.nofocus != PRIORITY_LEVEL_PAUSE ) {
-                            CPU_Enable_SkipAutoAdjust();
-                        }
+                        // JBO
+                        //if( sdl.priority.nofocus != PRIORITY_LEVEL_PAUSE ) {
+                        //    CPU_Enable_SkipAutoAdjust();
+                        //}
                     }
                 }
 
@@ -9192,20 +9198,20 @@ int main(int argc, char* argv[]) SDL_MAIN_NOEXCEPT {
         DEBUG_Init(); /* <- NTS: Relies on callback system */
 #endif
         Init_VGABIOS();
-        VOODOO_Init();
-        GLIDE_Init();
+        //VOODOO_Init();
+        //GLIDE_Init();
         PROGRAMS_Init(); /* <- NTS: Does not init programs, it inits the callback used later when creating the .COM programs on drive Z: */
-        PCSPEAKER_Init();
-        TANDYSOUND_Init();
-        MPU401_Init();
-        MIXER_Init();
-        MIDI_Init();
-        {
-            DOSBoxMenu::item *item;
+        //PCSPEAKER_Init();
+        //TANDYSOUND_Init();
+        //MPU401_Init();
+        //MIXER_Init();
+        //MIDI_Init();
+        //{
+        //    DOSBoxMenu::item *item;
 
-            MAPPER_AddHandler(Sendkeymapper, MK_delete, MMODHOST, "sendkey_mapper", "Send special key", &item);
-            item->set_text("Send special key");
-        }
+        //    MAPPER_AddHandler(Sendkeymapper, MK_delete, MMODHOST, "sendkey_mapper", "Send special key", &item);
+        //    item->set_text("Send special key");
+        //}
         CPU_Init();
         Weitek_Init();
 #if C_FPU
@@ -9215,11 +9221,11 @@ int main(int argc, char* argv[]) SDL_MAIN_NOEXCEPT {
         ISAPNP_Cfg_Init();
         FDC_Primary_Init();
         KEYBOARD_Init();
-        SBLASTER_Init();
-        JOYSTICK_Init();
-        PS1SOUND_Init();
-        DISNEY_Init();
-        GUS_Init();
+        //SBLASTER_Init();
+        //JOYSTICK_Init();
+        //PS1SOUND_Init();
+        //DISNEY_Init();
+        //GUS_Init();
         IDE_Init();
         IMFC_Init();
         INNOVA_Init();

@@ -86,4 +86,8 @@ void PIC_RemoveEvents(PIC_EventHandler handler);
 void PIC_RemoveSpecificEvents(PIC_EventHandler handler, Bitu val);
 
 void PIC_SetIRQMask(Bitu irq, bool masked);
+
+pic_tickindex_t JBO_GetNextIndex();
+void JBO_StartPICAddEventTrace();
+
 #endif
